@@ -1,0 +1,136 @@
+# Publishes a PLO App release: builds the Windows and macOS installers from
+# the private source at a version tag, signs the update bundles, smoke-tests
+# the installers, writes latest.json (the feed the app's updater reads) and
+# attaches everything to a GitHub Release here. Manual only (Actions tab >
+# Release > Run), after the tag has been pushed to the source repository.
+#
+# Secrets: PLO_APP_TOKEN (read-only Contents on the source repository),
+# TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD (the
+# updater signing key; its public half is in the app's tauri.conf.json).
+name: Release
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Version tag in the source repository (e.g. v0.1.1)
+        required: true
+      notes:
+        description: What's new (shown in the app's update bar)
+        default: Fixes and improvements.
+        required: true
+permissions:
+  contents: read
+env:
+  SOURCE_REPO: danielgoulopoulos98-spec/plo_app
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            name: windows
+          - os: macos-latest
+            name: macos
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.tag }}
+          token: ${{ secrets.PLO_APP_TOKEN }}
+          path: src
+          persist-credentials: false
+      - name: Version agrees with the tag
+        run: node src/scripts/version.mjs check "${{ inputs.tag }}"
+      - name: The updater's public key is set
+        shell: bash
+        run: |
+          if grep -q PUBLIC_KEY_GOES_HERE src/app/src-tauri/tauri.conf.json; then
+            echo "plugins.updater.pubkey in tauri.conf.json is still the placeholder"; exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src/app/src-tauri -> target
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: src/app/package-lock.json
+      - run: npm ci
+        working-directory: src/app
+      - name: Build (with signed update bundles)
+        working-directory: src/app
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npx tauri build --config '{"bundle":{"createUpdaterArtifacts":true}}'
+      - name: Smoke test (NSIS, MSI)
+        if: matrix.name == 'windows'
+        shell: pwsh
+        run: |
+          foreach ($i in @(Get-ChildItem src/app/src-tauri/target/release/bundle/nsis/*.exe) + @(Get-ChildItem src/app/src-tauri/target/release/bundle/msi/*.msi)) {
+            powershell -ExecutionPolicy Bypass -File src/scripts/smoke_test.ps1 $i.FullName
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+      - name: Smoke test (DMG)
+        if: matrix.name == 'macos'
+        run: bash src/scripts/smoke_test.sh "$(ls src/app/src-tauri/target/release/bundle/dmg/*.dmg | head -n 1)"
+      - name: Collect (names without spaces)
+        shell: bash
+        run: |
+          v="${{ inputs.tag }}"; v="${v#v}"
+          b=src/app/src-tauri/target/release/bundle
+          mkdir out
+          if [ "${{ matrix.name }}" = windows ]; then
+            cp $b/nsis/*_x64-setup.exe "out/PLO-App_${v}_x64-setup.exe"
+            cp $b/nsis/*_x64-setup.exe.sig "out/PLO-App_${v}_x64-setup.exe.sig"
+            cp $b/msi/*.msi "out/PLO-App_${v}_x64_en-US.msi"
+          else
+            cp $b/dmg/*.dmg "out/PLO-App_${v}_aarch64.dmg"
+            cp "$b/macos/PLO App.app.tar.gz" "out/PLO-App_${v}_aarch64.app.tar.gz"
+            cp "$b/macos/PLO App.app.tar.gz.sig" "out/PLO-App_${v}_aarch64.app.tar.gz.sig"
+          fi
+          ls -la out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.name }}
+          path: out/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.tag }}
+          token: ${{ secrets.PLO_APP_TOKEN }}
+          path: src
+          sparse-checkout: |
+            docs
+            scripts
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Write latest.json and the release notes
+        env:
+          TAG: ${{ inputs.tag }}
+          NOTES: ${{ inputs.notes }}
+          REPO: ${{ github.repository }}
+        run: python3 src/scripts/release_feed.py
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          cat out/latest.json
+          gh release create "$TAG" --repo "${{ github.repository }}" --title "PLO App ${TAG#v}" \
+            --notes-file notes.md --latest out/*

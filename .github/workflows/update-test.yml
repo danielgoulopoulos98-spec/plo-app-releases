@@ -1,0 +1,72 @@
+# Tests the updater end to end against the published releases: installs an
+# older release, lets it update itself to the latest one, and checks the new
+# version runs, a tampered or wrongly signed update is refused, and the
+# user's files survive. Manual only (Actions tab > Update test > Run).
+name: Update test
+on:
+  workflow_dispatch:
+    inputs:
+      from:
+        description: The older release to update from (e.g. v0.1.0)
+        required: true
+      ref:
+        description: Source ref for the test scripts
+        default: main
+        required: true
+permissions:
+  contents: read
+env:
+  SOURCE_REPO: danielgoulopoulos98-spec/plo_app
+
+jobs:
+  update:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: windows
+          - os: macos-latest
+            name: macos
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.PLO_APP_TOKEN }}
+          path: src
+          sparse-checkout: scripts
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Download the old and the latest release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest="$(gh release view --repo "${{ github.repository }}" --json tagName -q .tagName)"
+          echo "LATEST=${latest#v}" >> "$GITHUB_ENV"
+          echo "Updating ${{ inputs.from }} -> $latest"
+          if [ "${{ matrix.name }}" = windows ]; then old='*_x64-setup.exe'; new='*_x64-setup.exe'; else old='*_aarch64.dmg'; new='*_aarch64.app.tar.gz'; fi
+          gh release download "${{ inputs.from }}" --repo "${{ github.repository }}" -p "$old" -D old
+          gh release download "$latest" --repo "${{ github.repository }}" -p "$new" -D new
+          ls -la old new
+      - name: Sign the latest update with another key
+        shell: bash
+        run: |
+          npx --yes @tauri-apps/cli@2 signer generate --ci -p "" -w wrong.key
+          f="$(ls new/* | head -n 1)"
+          npx --yes @tauri-apps/cli@2 signer sign -f wrong.key -p "" "$f"
+          cp "$f.sig" wrong.sig
+      - name: Update test (Windows)
+        if: matrix.name == 'windows'
+        shell: pwsh
+        run: |
+          $old = Get-ChildItem old/*.exe | Select-Object -First 1
+          powershell -ExecutionPolicy Bypass -File src/scripts/update_test.ps1 $old.FullName $env:LATEST wrong.sig
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Update test (macOS)
+        if: matrix.name == 'macos'
+        run: bash src/scripts/update_test.sh "$(ls old/*.dmg | head -n 1)" "$LATEST" wrong.sig
